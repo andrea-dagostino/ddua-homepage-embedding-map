@@ -1,0 +1,90 @@
+name: Mappa degli articoli
+
+# Ogni giorno legge la sitemap del blog. Se ci sono articoli nuovi o modificati ricalcola
+# la mappa e la ripubblica su GitHub Pages; altrimenti lascia online il file che c'è già.
+
+on:
+  schedule:
+    - cron: "15 4 * * *"      # ogni giorno alle 04:15 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["pipeline/**", "requirements.txt", ".github/workflows/mappa.yml"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: mappa
+  cancel-in-progress: false
+
+env:
+  FASTEMBED_CACHE_PATH: .cache/modello
+
+jobs:
+  costruisci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      pubblica: ${{ steps.build.outputs.pubblica }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - run: python -m pytest -q
+
+      # Il modello (2,2 GB) non cambia: una cache sola, riusata sempre.
+      - name: Cache del modello
+        uses: actions/cache@v4
+        with:
+          path: .cache/modello
+          key: modello-e5-large-v1
+
+      # Articoli scaricati e vettori già calcolati: ogni giro salva una cache aggiornata.
+      - name: Cache di articoli e vettori
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/articoli
+            .cache/vettori
+          key: dati-${{ github.run_id }}
+          restore-keys: dati-
+
+      - name: Scarica la mappa già pubblicata
+        env:
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/mappa.json
+        run: curl -fsSL "$PAGES_URL" -o precedente.json || echo "Nessuna mappa pubblicata finora."
+
+      - name: Costruisci la mappa
+        id: build
+        run: |
+          python -m pipeline.costruisci --cache .cache --out public/mappa.json --previous precedente.json
+          if [ -f public/mappa.json ]; then echo "pubblica=true" >> "$GITHUB_OUTPUT"; else echo "pubblica=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Prepara il sito
+        if: steps.build.outputs.pubblica == 'true'
+        run: touch public/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.build.outputs.pubblica == 'true'
+        with:
+          path: public
+
+  pubblica:
+    needs: costruisci
+    if: needs.costruisci.outputs.pubblica == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
